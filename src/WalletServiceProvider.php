@@ -3,13 +3,16 @@
 namespace LBHurtado\Wallet;
 
 use Illuminate\Support\ServiceProvider;
+use LBHurtado\Wallet\Contracts\ProductWalletTransferContract;
 use LBHurtado\Wallet\Contracts\SystemUserResolverContract;
 use LBHurtado\Wallet\Providers\EventServiceProvider;
+use LBHurtado\Wallet\Services\ProductWalletTransferService;
 use LBHurtado\Wallet\Services\SystemUserResolverService;
 use LBHurtado\Wallet\Treasury\Adapters\Bavix\BavixTreasuryAllocationOperationRuntime;
 use LBHurtado\Wallet\Treasury\Adapters\Bavix\BavixTreasuryPositionOperationRuntime;
 use LBHurtado\Wallet\Treasury\Adapters\Bavix\BavixTreasuryPositionReadModel;
 use LBHurtado\Wallet\Treasury\Adapters\Bavix\BavixTreasuryPositionRuntime;
+use LBHurtado\Wallet\Treasury\Adapters\Bavix\BavixTreasuryPositionWalletResolver;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryAllocationActivityReadModelContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryAllocationOperationContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryAllocationReadModelContract;
@@ -23,6 +26,7 @@ use LBHurtado\Wallet\Treasury\Contracts\TreasuryPlanningContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionOperationContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionProvisioningContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionReadModelContract;
+use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionWalletResolverContract;
 use LBHurtado\Wallet\Treasury\ReadModels\DatabaseTreasuryAllocationActivityReadModel;
 use LBHurtado\Wallet\Treasury\ReadModels\DatabaseTreasuryAllocationReadModel;
 use LBHurtado\Wallet\Treasury\ReadModels\DatabaseTreasuryInventoryPositionReadModel;
@@ -56,6 +60,11 @@ class WalletServiceProvider extends ServiceProvider
         $this->app->alias(
             SystemUserResolverService::class,
             SystemUserResolverContract::class
+        );
+
+        $this->app->singleton(
+            ProductWalletTransferContract::class,
+            ProductWalletTransferService::class,
         );
 
         $this->app->singleton(
@@ -116,6 +125,11 @@ class WalletServiceProvider extends ServiceProvider
         $this->app->singleton(
             TreasuryPositionReadModelContract::class,
             BavixTreasuryPositionReadModel::class
+        );
+
+        $this->app->singleton(
+            TreasuryPositionWalletResolverContract::class,
+            BavixTreasuryPositionWalletResolver::class,
         );
 
         $this->app->singleton(
