@@ -502,6 +502,82 @@ final class BavixTreasuryPositionOperationRuntime implements TreasuryPositionOpe
     public function derecognize(
         TreasuryPositionDerecognitionData $derecognition,
     ): TreasuryPositionDerecognitionData {
+        return $this->withdrawPosition($derecognition, [
+            TreasuryPositionPurpose::PayCodeReserve,
+            TreasuryPositionPurpose::BeneficiaryPayoutPayable,
+            TreasuryPositionPurpose::LegacyUnattributed,
+        ]);
+    }
+
+    public function correctPricingSubsidy(
+        string $sourcePositionReference,
+        int $recognitionId,
+        int $allocationId,
+        string $authorizationReference,
+    ): TreasuryPositionDerecognitionData {
+        $recognition = TreasuryPositionOperation::query()->findOrFail($recognitionId);
+        $allocation = TreasuryPositionOperation::query()->findOrFail($allocationId);
+        $orderReference = data_get($recognition->metadata, 'funding_order_reference');
+
+        if (! is_string($orderReference)
+            || trim($orderReference) === ''
+            || trim($authorizationReference) === ''
+            || blank(data_get($recognition->metadata, 'approved_by'))
+            || blank(data_get($allocation->metadata, 'approved_by'))
+            || $allocation->status !== 'committed'
+            || $recognition->status !== 'committed'
+            || $recognition->operation_type !== TreasuryPositionOperationType::Recognition
+            || $allocation->operation_type !== TreasuryPositionOperationType::Allocation
+            || $recognition->external_reference !== 'virtual-loss:public-auto-generate:'.$orderReference
+            || $allocation->external_reference !== $recognition->operation_reference
+            || data_get($allocation->metadata, 'funding_order_reference') !== $orderReference
+            || $allocation->amount_minor !== $recognition->amount_minor
+            || $allocation->currency !== $recognition->currency
+            || $allocation->source_position_id !== $recognition->destination_position_id
+        ) {
+            throw new TreasuryInvariantViolation('The pricing subsidy approval and ledger evidence do not match.');
+        }
+
+        $source = TreasuryPosition::query()->where('position_reference', $sourcePositionReference)->firstOrFail();
+        $clearing = TreasuryPosition::query()->findOrFail($recognition->destination_position_id);
+        $client = TreasuryPosition::query()->findOrFail($allocation->destination_position_id);
+
+        if ($clearing->purpose !== TreasuryPositionPurpose::TreasuryClearing
+            || $client->purpose !== TreasuryPositionPurpose::ClientFunds
+            || $source->principal_reference !== $clearing->principal_reference
+            || $source->settlement_resource_id !== $clearing->settlement_resource_id
+            || $source->connection_reference !== $clearing->connection_reference
+            || $client->settlement_resource_id !== $clearing->settlement_resource_id
+            || $client->connection_reference !== $clearing->connection_reference
+        ) {
+            throw new TreasuryInvariantViolation('The pricing subsidy must use its original Treasury connection and institution.');
+        }
+
+        $reference = "reset:{$clearing->connection_reference}:pricing-subsidy:{$recognitionId}:{$recognition->amount_minor}";
+
+        return $this->withdrawPosition(new TreasuryPositionDerecognitionData(
+            operationReference: $reference,
+            sourcePositionReference: $sourcePositionReference,
+            amountMinor: $recognition->amount_minor,
+            currency: $recognition->currency,
+            idempotencyKey: $reference,
+            externalReference: $recognition->external_reference,
+            metadata: [
+                'reason' => 'institution_funded_pricing_subsidy_correction',
+                'authorization_reference' => trim($authorizationReference),
+                'funding_order_reference' => $orderReference,
+                'recognition_operation_id' => $recognitionId,
+                'allocation_operation_id' => $allocationId,
+                'provider_inventory_changed' => false,
+            ],
+        ), [TreasuryPositionPurpose::ProductRevenue]);
+    }
+
+    /** @param list<TreasuryPositionPurpose> $eligiblePurposes */
+    private function withdrawPosition(
+        TreasuryPositionDerecognitionData $derecognition,
+        array $eligiblePurposes,
+    ): TreasuryPositionDerecognitionData {
         $this->assertRequest(
             $derecognition->operationReference,
             $derecognition->idempotencyKey,
@@ -524,7 +600,7 @@ final class BavixTreasuryPositionOperationRuntime implements TreasuryPositionOpe
         }
 
         try {
-            return DB::transaction(function () use ($derecognition, $requestHash): TreasuryPositionDerecognitionData {
+            return DB::transaction(function () use ($derecognition, $requestHash, $eligiblePurposes): TreasuryPositionDerecognitionData {
                 $source = $this->lockedPosition(
                     $derecognition->sourcePositionReference,
                 );
@@ -541,11 +617,7 @@ final class BavixTreasuryPositionOperationRuntime implements TreasuryPositionOpe
 
                 $this->assertPositionPurpose(
                     $source,
-                    [
-                        TreasuryPositionPurpose::PayCodeReserve,
-                        TreasuryPositionPurpose::BeneficiaryPayoutPayable,
-                        TreasuryPositionPurpose::LegacyUnattributed,
-                    ],
+                    $eligiblePurposes,
                     $derecognition->currency,
                 );
                 $this->assertOperationReferenceAvailable(
