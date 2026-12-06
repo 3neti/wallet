@@ -5,7 +5,9 @@ declare(strict_types=1);
 use Bavix\Wallet\Models\Transaction;
 use Bavix\Wallet\Models\Transfer;
 use Bavix\Wallet\Models\Wallet;
+use Illuminate\Support\Facades\DB;
 use LBHurtado\Wallet\Tests\Models\User;
+use LBHurtado\Wallet\Treasury\Adapters\Bavix\BavixTreasuryPositionOperationRuntime;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionOperationContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionProvisioningContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionReadModelContract;
@@ -23,6 +25,65 @@ use LBHurtado\Wallet\Treasury\Exceptions\TreasuryInvariantViolation;
 use LBHurtado\Wallet\Treasury\Exceptions\TreasuryOperationConflict;
 use LBHurtado\Wallet\Treasury\Models\TreasuryPosition;
 use LBHurtado\Wallet\Treasury\Models\TreasuryPositionOperation;
+
+it('corrects a previously allocated pricing subsidy once using only institutional product revenue', function () {
+    [$clearing, $client] = treasuryOperationPositions();
+    $system = User::query()->findOrFail($clearing->principal_id);
+    $revenue = app(TreasuryPositionProvisioningContract::class)->provision(
+        $system,
+        treasuryOperationPositionDefinition($system, TreasuryPositionPurpose::ProductRevenue),
+    );
+    $runtime = app(BavixTreasuryPositionOperationRuntime::class);
+    $revenuePosition = TreasuryPosition::query()->where('position_reference', $revenue->positionReference)->sole();
+    $revenueWallet = Wallet::query()->findOrFail($revenuePosition->internal_ledger_id);
+    $revenueWallet->deposit(1115_60);
+    $evidence = ['funding_order_reference' => 'fixture-order', 'approved_by' => 'fixture-operator'];
+    $runtime->recognize(new TreasuryPositionRecognitionData(
+        operationReference: 'fixture-subsidy-recognition',
+        destinationPositionReference: $clearing->position_reference,
+        amountMinor: 450,
+        currency: 'PHP',
+        idempotencyKey: 'fixture-subsidy-recognition',
+        externalReference: 'virtual-loss:public-auto-generate:fixture-order',
+        metadata: $evidence,
+    ));
+    $runtime->allocate(new TreasuryPositionAllocationData(
+        operationReference: 'fixture-subsidy-allocation',
+        sourcePositionReference: $clearing->position_reference,
+        destinationPositionReference: $client->position_reference,
+        amountMinor: 450,
+        currency: 'PHP',
+        idempotencyKey: 'fixture-subsidy-allocation',
+        externalReference: 'fixture-subsidy-recognition',
+        metadata: $evidence,
+    ));
+    $recognition = TreasuryPositionOperation::query()->where('operation_reference', 'fixture-subsidy-recognition')->sole();
+    $allocation = TreasuryPositionOperation::query()->where('operation_reference', 'fixture-subsidy-allocation')->sole();
+    $inventoryCount = DB::table('treasury_inventory_operations')->count();
+    $transactionsBefore = Transaction::query()->count();
+
+    expect(fn () => $runtime->correctPricingSubsidy($revenue->positionReference, $recognition->id, $allocation->id, ' '))
+        ->toThrow(TreasuryInvariantViolation::class);
+    expect(fn () => $runtime->correctPricingSubsidy($revenue->positionReference, $recognition->id, $recognition->id, 'approval'))
+        ->toThrow(TreasuryInvariantViolation::class);
+    expect(fn () => $runtime->correctPricingSubsidy($clearing->position_reference, $recognition->id, $allocation->id, 'approval'))
+        ->toThrow(TreasuryInvariantViolation::class);
+    expect(Transaction::query()->count())->toBe($transactionsBefore);
+
+    $first = $runtime->correctPricingSubsidy($revenue->positionReference, $recognition->id, $allocation->id, 'approval');
+    $replay = $runtime->correctPricingSubsidy($revenue->positionReference, $recognition->id, $allocation->id, 'approval');
+
+    expect($replay->toArray())->toBe($first->toArray())
+        ->and($first->amountMinor)->toBe(450)
+        ->and($first->metadata['authorization_reference'])->toBe('approval')
+        ->and($first->metadata['provider_inventory_changed'])->toBeFalse()
+        ->and($revenueWallet->refresh()->getBalanceIntAttribute())->toBe(1111_10)
+        ->and(Wallet::query()->findOrFail($client->internal_ledger_id)->getBalanceIntAttribute())->toBe(450)
+        ->and(Transaction::query()->count())->toBe($transactionsBefore + 1)
+        ->and(DB::table('treasury_inventory_operations')->count())->toBe($inventoryCount);
+    expect(fn () => $runtime->correctPricingSubsidy($revenue->positionReference, $recognition->id, $allocation->id, 'different-approval'))
+        ->toThrow(TreasuryOperationConflict::class);
+});
 
 it('recognizes provider funds into clearing and allocates them once to client funds', function () {
     [$clearing, $client] = treasuryOperationPositions();

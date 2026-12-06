@@ -4,9 +4,8 @@ declare(strict_types=1);
 
 namespace LBHurtado\Wallet\Treasury\Contracts;
 
-use Bavix\Wallet\Interfaces\Wallet;
-
 interface TreasuryPositionWalletResolverContract
 {
-    public function resolve(string $positionReference): Wallet;
+    /** Resolve the adapter-specific ledger for an existing Treasury position. */
+    public function resolve(string $positionReference): object;
 }
