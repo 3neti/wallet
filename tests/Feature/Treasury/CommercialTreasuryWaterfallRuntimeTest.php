@@ -3,9 +3,11 @@
 declare(strict_types=1);
 
 use Bavix\Wallet\Models\Wallet;
+use Illuminate\Support\Facades\DB;
 use LBHurtado\Wallet\Tests\Models\User;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionOperationContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionProvisioningContract;
+use LBHurtado\Wallet\Treasury\Contracts\TreasuryRevenueSweepContract;
 use LBHurtado\Wallet\Treasury\Data\TreasuryPositionAllocationData;
 use LBHurtado\Wallet\Treasury\Data\TreasuryPositionCommercialChargeData;
 use LBHurtado\Wallet\Treasury\Data\TreasuryPositionCommercialReversalData;
@@ -13,12 +15,42 @@ use LBHurtado\Wallet\Treasury\Data\TreasuryPositionDefinitionData;
 use LBHurtado\Wallet\Treasury\Data\TreasuryPositionInternalPayableSettlementData;
 use LBHurtado\Wallet\Treasury\Data\TreasuryPositionPayableSettlementData;
 use LBHurtado\Wallet\Treasury\Data\TreasuryPositionRecognitionData;
+use LBHurtado\Wallet\Treasury\Data\TreasuryPositionReservationData;
 use LBHurtado\Wallet\Treasury\Enums\TreasuryCustodyMode;
 use LBHurtado\Wallet\Treasury\Enums\TreasuryPositionPurpose;
 use LBHurtado\Wallet\Treasury\Exceptions\TreasuryInvariantViolation;
 use LBHurtado\Wallet\Treasury\Exceptions\TreasuryOperationConflict;
 use LBHurtado\Wallet\Treasury\Models\TreasuryPosition;
 use LBHurtado\Wallet\Treasury\Models\TreasuryPositionOperation;
+
+it('consumes a product revenue hold exactly once across the same principal’s two bank resources', function (): void {
+    $positions = commercialWaterfallPositions();
+    $source = $positions['product_revenue'];
+    $owner = $source->principal;
+    $provision = app(TreasuryPositionProvisioningContract::class);
+    $held = $provision->provision($owner, commercialPositionDefinition($owner, TreasuryPositionPurpose::RevenueSweepReserve));
+    $destination = $provision->provision($owner, TreasuryPositionDefinitionData::from(array_replace(
+        commercialPositionDefinition($owner, TreasuryPositionPurpose::ProductRevenue)->toArray(),
+        ['positionReference' => 'fixture:treasury:revenue', 'connectionReference' => 'treasury',
+            'settlementResourceReference' => 'resource:treasury', 'idempotencyKey' => 'register:fixture:treasury:revenue'],
+    )));
+    DB::transaction(fn () => Wallet::findOrFail($source->internal_ledger_id)->deposit(950));
+    $service = app(TreasuryRevenueSweepContract::class);
+    $move = static fn (string $step, string $from, string $to, int $amount = 950) => new TreasuryPositionReservationData(
+        "fixture:$step", $from, $to, $amount, 'PHP', "fixture:$step", 'fixture',
+    );
+    $hold = $move('hold', $source->position_reference, $held->positionReference);
+    expect($service->holdRevenueSweep($hold)->id)->toBe($service->holdRevenueSweep($hold)->id);
+    expect(fn () => $service->settleRevenueSweep($move('settle', $held->positionReference, $destination->positionReference, 949)))
+        ->toThrow(TreasuryInvariantViolation::class);
+    expect(fn () => $service->settleRevenueSweep($move('settle', $held->positionReference, $source->position_reference)))
+        ->toThrow(TreasuryInvariantViolation::class);
+    $settle = $move('settle', $held->positionReference, $destination->positionReference);
+    expect($service->settleRevenueSweep($settle)->id)->toBe($service->settleRevenueSweep($settle)->id)
+        ->and(commercialPositionBalance($source))->toBe(0)
+        ->and(commercialPositionBalance(TreasuryPosition::where('position_reference', $destination->positionReference)->sole()))->toBe(950)
+        ->and(TreasuryPositionOperation::where('external_reference', 'fixture')->count())->toBe(2);
+});
 
 it('charges client funds into commercial clearing and posts one exact waterfall', function () {
     $positions = commercialWaterfallPositions();

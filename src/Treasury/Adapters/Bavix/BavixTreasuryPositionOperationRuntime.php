@@ -11,6 +11,7 @@ use Illuminate\Support\Facades\DB;
 use JsonException;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryMetadataSanitizerContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionOperationContract;
+use LBHurtado\Wallet\Treasury\Contracts\TreasuryRevenueSweepContract;
 use LBHurtado\Wallet\Treasury\Data\TreasuryPositionAllocationData;
 use LBHurtado\Wallet\Treasury\Data\TreasuryPositionCommercialChargeData;
 use LBHurtado\Wallet\Treasury\Data\TreasuryPositionCommercialReversalData;
@@ -28,7 +29,7 @@ use LBHurtado\Wallet\Treasury\Exceptions\TreasuryOperationConflict;
 use LBHurtado\Wallet\Treasury\Models\TreasuryPosition;
 use LBHurtado\Wallet\Treasury\Models\TreasuryPositionOperation;
 
-final class BavixTreasuryPositionOperationRuntime implements TreasuryPositionOperationContract
+final class BavixTreasuryPositionOperationRuntime implements TreasuryPositionOperationContract, TreasuryRevenueSweepContract
 {
     public function __construct(
         private readonly TreasuryMetadataSanitizerContract $metadataSanitizer,
@@ -442,6 +443,31 @@ final class BavixTreasuryPositionOperationRuntime implements TreasuryPositionOpe
 
             return $this->commercialReversalData($existing);
         }
+    }
+
+    public function holdRevenueSweep(TreasuryPositionReservationData $movement): TreasuryPositionOperation
+    {
+        if ($movement->operationReference !== $movement->externalReference.':hold' || $movement->idempotencyKey !== $movement->operationReference) {
+            throw new TreasuryInvariantViolation('A sweep requires a single stable hold reference.');
+        }
+
+        return $this->transferPositionBalance($movement, TreasuryPositionOperationType::RevenueSweepHold,
+            TreasuryPositionPurpose::ProductRevenue, TreasuryPositionPurpose::RevenueSweepReserve);
+    }
+
+    public function settleRevenueSweep(TreasuryPositionReservationData $movement): TreasuryPositionOperation
+    {
+        $hold = TreasuryPositionOperation::query()->with('destinationPosition')
+            ->where('operation_reference', $movement->externalReference.':hold')->sole();
+        if ($hold->operation_type !== TreasuryPositionOperationType::RevenueSweepHold || $hold->status !== 'committed'
+            || $hold->destinationPosition->position_reference !== $movement->sourcePositionReference
+            || $hold->amount_minor !== $movement->amountMinor || $hold->currency !== $movement->currency
+            || $movement->operationReference !== $movement->externalReference.':settle' || $movement->idempotencyKey !== $movement->operationReference) {
+            throw new TreasuryInvariantViolation('Sweep settlement must consume its exact original hold once.');
+        }
+
+        return $this->transferPositionBalance($movement, TreasuryPositionOperationType::RevenueSweepSettlement,
+            TreasuryPositionPurpose::RevenueSweepReserve, TreasuryPositionPurpose::ProductRevenue);
     }
 
     public function reserve(
@@ -951,7 +977,20 @@ final class BavixTreasuryPositionOperationRuntime implements TreasuryPositionOpe
                     $destinationPurpose,
                     $movement->currency,
                 );
-                $this->assertCompatiblePositions($source, $destination);
+                if (in_array($type, [TreasuryPositionOperationType::RevenueSweepHold, TreasuryPositionOperationType::RevenueSweepSettlement], true)
+                    && ($source->principal_type !== $destination->principal_type || $source->principal_id !== $destination->principal_id
+                        || $source->principal_reference !== $destination->principal_reference)) {
+                    throw new TreasuryInvariantViolation('Revenue sweep positions must belong to the same principal.');
+                }
+                if ($type === TreasuryPositionOperationType::RevenueSweepSettlement) {
+                    if ($source->settlement_resource_id === $destination->settlement_resource_id
+                        || $source->connection_reference === $destination->connection_reference
+                        || $source->provider !== $destination->provider || $source->decimal_places !== $destination->decimal_places) {
+                        throw new TreasuryInvariantViolation('Revenue sweep settlement requires distinct resources on compatible connections.');
+                    }
+                } else {
+                    $this->assertCompatiblePositions($source, $destination);
+                }
                 $this->assertOperationReferenceAvailable($movement->operationReference);
                 $ledgers = $this->lockedLedgers([
                     (int) $source->internal_ledger_id,

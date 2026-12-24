@@ -27,6 +27,7 @@ use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionOperationContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionProvisioningContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionReadModelContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionWalletResolverContract;
+use LBHurtado\Wallet\Treasury\Contracts\TreasuryRevenueSweepContract;
 use LBHurtado\Wallet\Treasury\ReadModels\DatabaseTreasuryAllocationActivityReadModel;
 use LBHurtado\Wallet\Treasury\ReadModels\DatabaseTreasuryAllocationReadModel;
 use LBHurtado\Wallet\Treasury\ReadModels\DatabaseTreasuryInventoryPositionReadModel;
@@ -132,6 +133,7 @@ class WalletServiceProvider extends ServiceProvider
             BavixTreasuryPositionWalletResolver::class,
         );
 
+        $this->app->bind(TreasuryRevenueSweepContract::class, BavixTreasuryPositionOperationRuntime::class);
         $this->app->singleton(
             TreasuryPositionOperationContract::class,
             BavixTreasuryPositionOperationRuntime::class
