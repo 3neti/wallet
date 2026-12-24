@@ -8,6 +8,8 @@ enum TreasuryPositionOperationType: string
 {
     case Recognition = 'recognition';
     case Allocation = 'allocation';
+    case RevenueSweepHold = 'revenue_sweep_hold';
+    case RevenueSweepSettlement = 'revenue_sweep_settlement';
     case Reservation = 'reservation';
     case Release = 'release';
     case PayoutRecoveryHold = 'payout_recovery_hold';

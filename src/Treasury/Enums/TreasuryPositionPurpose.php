@@ -15,6 +15,7 @@ enum TreasuryPositionPurpose: string
     case LegacyUnattributed = 'legacy_unattributed';
     case CommercialClearing = 'commercial_clearing';
     case ProviderCostPayable = 'provider_cost_payable';
+    case RevenueSweepReserve = 'revenue_sweep_reserve';
     case ProductRevenue = 'product_revenue';
     case PartnerCommissionPayable = 'partner_commission_payable';
     case RoyaltyPayable = 'royalty_payable';
@@ -33,6 +34,7 @@ enum TreasuryPositionPurpose: string
             self::LegacyUnattributed => 'Legacy Unattributed Position',
             self::CommercialClearing => 'Commercial Waterfall Clearing Position',
             self::ProviderCostPayable => 'Provider Cost Payable Position',
+            self::RevenueSweepReserve => 'Revenue Sweep Reserve',
             self::ProductRevenue => 'Product Revenue Position',
             self::PartnerCommissionPayable => 'Partner Commission Payable Position',
             self::RoyaltyPayable => 'Royalty Payable Position',
