@@ -10,6 +10,7 @@ use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use JsonException;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryMetadataSanitizerContract;
+use LBHurtado\Wallet\Treasury\Contracts\TreasuryOpeningCutoverContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionOperationContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryRevenueSweepContract;
 use LBHurtado\Wallet\Treasury\Data\TreasuryPositionAllocationData;
@@ -29,7 +30,7 @@ use LBHurtado\Wallet\Treasury\Exceptions\TreasuryOperationConflict;
 use LBHurtado\Wallet\Treasury\Models\TreasuryPosition;
 use LBHurtado\Wallet\Treasury\Models\TreasuryPositionOperation;
 
-final class BavixTreasuryPositionOperationRuntime implements TreasuryPositionOperationContract, TreasuryRevenueSweepContract
+final class BavixTreasuryPositionOperationRuntime implements TreasuryOpeningCutoverContract, TreasuryPositionOperationContract, TreasuryRevenueSweepContract
 {
     public function __construct(
         private readonly TreasuryMetadataSanitizerContract $metadataSanitizer,
@@ -37,6 +38,43 @@ final class BavixTreasuryPositionOperationRuntime implements TreasuryPositionOpe
 
     public function recognize(
         TreasuryPositionRecognitionData $recognition,
+    ): TreasuryPositionRecognitionData {
+        return $this->depositPosition($recognition, [
+            TreasuryPositionPurpose::TreasuryClearing,
+            TreasuryPositionPurpose::LegacyUnattributed,
+        ]);
+    }
+
+    public function creditOpeningPosition(TreasuryPositionRecognitionData $credit): TreasuryPositionRecognitionData
+    {
+        $this->assertOpeningApproval($credit->metadata);
+
+        return $this->depositPosition($credit, [TreasuryPositionPurpose::ClientFunds]);
+    }
+
+    public function debitOpeningPosition(TreasuryPositionDerecognitionData $debit): TreasuryPositionDerecognitionData
+    {
+        $this->assertOpeningApproval($debit->metadata);
+
+        return $this->withdrawPosition($debit, [
+            TreasuryPositionPurpose::ClientFunds,
+            TreasuryPositionPurpose::ProductRevenue,
+            TreasuryPositionPurpose::AccountFundingReserve,
+        ]);
+    }
+
+    private function assertOpeningApproval(array $metadata): void
+    {
+        if (DB::transactionLevel() === 0 || ! preg_match('/\A[a-f0-9]{64}\z/', $metadata['opening_approval'] ?? '')
+            || blank($metadata['disposition_evidence'] ?? null)) {
+            throw new TreasuryInvariantViolation('An opening adjustment requires a transaction, a reviewed digest and disposition evidence.');
+        }
+    }
+
+    /** @param list<TreasuryPositionPurpose> $eligiblePurposes */
+    private function depositPosition(
+        TreasuryPositionRecognitionData $recognition,
+        array $eligiblePurposes,
     ): TreasuryPositionRecognitionData {
         $this->assertRequest(
             $recognition->operationReference,
@@ -60,7 +98,7 @@ final class BavixTreasuryPositionOperationRuntime implements TreasuryPositionOpe
         }
 
         try {
-            return DB::transaction(function () use ($recognition, $requestHash): TreasuryPositionRecognitionData {
+            return DB::transaction(function () use ($recognition, $requestHash, $eligiblePurposes): TreasuryPositionRecognitionData {
                 $destination = $this->lockedPosition(
                     $recognition->destinationPositionReference,
                 );
@@ -77,10 +115,7 @@ final class BavixTreasuryPositionOperationRuntime implements TreasuryPositionOpe
 
                 $this->assertPositionPurpose(
                     $destination,
-                    [
-                        TreasuryPositionPurpose::TreasuryClearing,
-                        TreasuryPositionPurpose::LegacyUnattributed,
-                    ],
+                    $eligiblePurposes,
                     $recognition->currency,
                 );
                 $this->assertOperationReferenceAvailable($recognition->operationReference);
@@ -489,6 +524,39 @@ final class BavixTreasuryPositionOperationRuntime implements TreasuryPositionOpe
             type: TreasuryPositionOperationType::Reservation,
             sourcePurpose: TreasuryPositionPurpose::AccountFundingReserve,
             destinationPurpose: TreasuryPositionPurpose::PayCodeReserve,
+        ));
+    }
+
+    public function reverseAccountFundingReservation(string $reservationReference, string $approval): TreasuryPositionReleaseData
+    {
+        if (DB::transactionLevel() === 0 || ! preg_match('/\A[a-f0-9]{64}\z/', $approval)) {
+            throw new TreasuryInvariantViolation('A system funding reversal requires an approved transaction.');
+        }
+
+        $original = TreasuryPositionOperation::query()->with(['sourcePosition', 'destinationPosition'])
+            ->where('operation_reference', $reservationReference)->lockForUpdate()->firstOrFail();
+        if ($original->operation_type !== TreasuryPositionOperationType::Reservation || $original->status !== 'committed'
+            || $original->sourcePosition?->purpose !== TreasuryPositionPurpose::AccountFundingReserve
+            || $original->destinationPosition?->purpose !== TreasuryPositionPurpose::PayCodeReserve) {
+            throw new TreasuryInvariantViolation('The recorded system funding reservation cannot be reversed.');
+        }
+
+        $reference = 'opening-funding-return:'.hash('sha256', $reservationReference);
+
+        return $this->releaseData($this->transferPositionBalance(
+            movement: new TreasuryPositionReleaseData(
+                operationReference: $reference,
+                sourcePositionReference: $original->destinationPosition->position_reference,
+                destinationPositionReference: $original->sourcePosition->position_reference,
+                amountMinor: $original->amount_minor,
+                currency: $original->currency,
+                idempotencyKey: $reference,
+                externalReference: $reservationReference,
+                metadata: ['opening_approval' => $approval, 'original_operation_id' => $original->id],
+            ),
+            type: TreasuryPositionOperationType::Release,
+            sourcePurpose: TreasuryPositionPurpose::PayCodeReserve,
+            destinationPurpose: TreasuryPositionPurpose::AccountFundingReserve,
         ));
     }
 

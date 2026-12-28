@@ -8,6 +8,7 @@ use Bavix\Wallet\Models\Wallet;
 use Illuminate\Support\Facades\DB;
 use LBHurtado\Wallet\Tests\Models\User;
 use LBHurtado\Wallet\Treasury\Adapters\Bavix\BavixTreasuryPositionOperationRuntime;
+use LBHurtado\Wallet\Treasury\Contracts\TreasuryOpeningCutoverContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionOperationContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionProvisioningContract;
 use LBHurtado\Wallet\Treasury\Contracts\TreasuryPositionReadModelContract;
@@ -737,3 +738,27 @@ function treasuryOperationPositionDefinition(
         reconciliationReference: "reconciliation:{$provider}:{$connection}",
     );
 }
+
+it('requires an approved cutover transaction and protects outstanding reserve positions', function () {
+    [$reserve, $client] = treasuryOperationPositions(TreasuryPositionPurpose::PayCodeReserve);
+    $runtime = app(TreasuryOpeningCutoverContract::class);
+    $proof = ['opening_approval' => str_repeat('a', 64), 'disposition_evidence' => 'reviewed-client-opening'];
+    $credit = new TreasuryPositionRecognitionData(
+        'fixture-approved-opening', $client->position_reference, 100, 'PHP', 'fixture-approved-opening',
+        'fixture-review', metadata: $proof,
+    );
+    $unapproved = new TreasuryPositionRecognitionData(
+        'fixture-unapproved-opening', $client->position_reference, 100, 'PHP',
+        'fixture-unapproved-opening', 'fixture-review',
+    );
+    expect(fn () => $runtime->creditOpeningPosition($unapproved))
+        ->toThrow(TreasuryInvariantViolation::class, 'reviewed digest');
+    DB::transaction(function () use ($runtime, $credit, $reserve, $proof): void {
+        expect($runtime->creditOpeningPosition($credit)->amountMinor)->toBe(100);
+        expect(fn () => $runtime->debitOpeningPosition(new TreasuryPositionDerecognitionData(
+            'fixture-protected-opening', $reserve->position_reference, 100, 'PHP',
+            'fixture-protected-opening', 'fixture-review', metadata: $proof,
+        )))->toThrow(TreasuryInvariantViolation::class);
+    });
+    expect(Wallet::query()->findOrFail($client->internal_ledger_id)->getBalanceIntAttribute())->toBe(100);
+});
