@@ -56,6 +56,10 @@ final class BavixTreasuryPositionOperationRuntime implements TreasuryOpeningCuto
     {
         $this->assertOpeningApproval($debit->metadata);
 
+        if (($debit->metadata['opening_disposition'] ?? null) === 'system_royalty_closure') {
+            return $this->withdrawPosition($debit, [TreasuryPositionPurpose::RoyaltyPayable], closeSystemRoyalty: true);
+        }
+
         return $this->withdrawPosition($debit, [
             TreasuryPositionPurpose::ClientFunds,
             TreasuryPositionPurpose::ProductRevenue,
@@ -671,6 +675,7 @@ final class BavixTreasuryPositionOperationRuntime implements TreasuryOpeningCuto
     private function withdrawPosition(
         TreasuryPositionDerecognitionData $derecognition,
         array $eligiblePurposes,
+        bool $closeSystemRoyalty = false,
     ): TreasuryPositionDerecognitionData {
         $this->assertRequest(
             $derecognition->operationReference,
@@ -694,7 +699,7 @@ final class BavixTreasuryPositionOperationRuntime implements TreasuryOpeningCuto
         }
 
         try {
-            return DB::transaction(function () use ($derecognition, $requestHash, $eligiblePurposes): TreasuryPositionDerecognitionData {
+            return DB::transaction(function () use ($derecognition, $requestHash, $eligiblePurposes, $closeSystemRoyalty): TreasuryPositionDerecognitionData {
                 $source = $this->lockedPosition(
                     $derecognition->sourcePositionReference,
                 );
@@ -718,6 +723,19 @@ final class BavixTreasuryPositionOperationRuntime implements TreasuryOpeningCuto
                     $derecognition->operationReference,
                 );
                 $ledger = $this->lockedLedger((int) $source->internal_ledger_id);
+                if ($closeSystemRoyalty) {
+                    $systemReference = sprintf(
+                        'position:system:%s:%s:%s:royalty-payable',
+                        $source->provider,
+                        $source->connection_reference,
+                        strtolower($source->currency),
+                    );
+                    if ($source->position_reference !== $systemReference
+                        || $source->principal_reference !== ($derecognition->metadata['expected_principal_reference'] ?? null)
+                        || (int) $ledger->getAvailableBalanceAttribute() !== $derecognition->amountMinor) {
+                        throw new TreasuryInvariantViolation('Royalty closure must match the system position, its recorded principal, and its full balance.');
+                    }
+                }
                 $transaction = $ledger->withdraw($derecognition->amountMinor, [
                     ...$this->metadataSanitizer->forPersistence(
                         $derecognition->metadata,

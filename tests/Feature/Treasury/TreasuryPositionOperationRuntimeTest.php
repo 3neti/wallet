@@ -762,3 +762,46 @@ it('requires an approved cutover transaction and protects outstanding reserve po
     });
     expect(Wallet::query()->findOrFail($client->internal_ledger_id)->getBalanceIntAttribute())->toBe(100);
 });
+
+it('closes only the exact system royalty balance and supports rollback and replay', function () {
+    [$royalty] = treasuryOperationPositions(TreasuryPositionPurpose::RoyaltyPayable);
+    $royalty->forceFill(['position_reference' => 'position:system:netbank:primary:php:royalty-payable'])->save();
+    $ledger = Wallet::query()->findOrFail($royalty->internal_ledger_id);
+    $ledger->deposit(56120);
+    $runtime = app(TreasuryOpeningCutoverContract::class);
+    $debit = fn (int $amount, string $principal) => new TreasuryPositionDerecognitionData(
+        'fixture-royalty-closure', $royalty->position_reference, $amount, 'PHP',
+        'fixture-royalty-closure', 'fixture-cutover',
+        metadata: [
+            'opening_approval' => str_repeat('b', 64),
+            'disposition_evidence' => 'fixture-royalty-approval',
+            'opening_disposition' => 'system_royalty_closure',
+            'expected_principal_reference' => $principal,
+        ],
+    );
+    $closure = $debit(56120, $royalty->principal_reference);
+
+    expect(fn () => DB::transaction(fn () => $runtime->debitOpeningPosition($debit(56119, $royalty->principal_reference))))
+        ->toThrow(TreasuryInvariantViolation::class, 'full balance');
+    expect(fn () => DB::transaction(fn () => $runtime->debitOpeningPosition($debit(56120, 'wrong-owner'))))
+        ->toThrow(TreasuryInvariantViolation::class, 'recorded principal');
+
+    expect(fn () => DB::transaction(function () use ($runtime, $closure): void {
+        $runtime->debitOpeningPosition($closure);
+        throw new RuntimeException('fixture rollback');
+    }))->toThrow(RuntimeException::class, 'fixture rollback');
+    expect((int) $ledger->fresh()->getAvailableBalanceAttribute())->toBe(56120)
+        ->and(TreasuryPositionOperation::query()->where('operation_reference', 'fixture-royalty-closure')->exists())->toBeFalse();
+
+    // The test harness keeps an outer transaction open, so Bavix does not purge on this savepoint rollback.
+    app(\Bavix\Wallet\Services\RegulatorServiceInterface::class)->purge();
+    app(\Bavix\Wallet\Services\RegulatorServiceInterface::class)->forget($ledger);
+    $ledger->refreshBalance();
+
+    DB::transaction(function () use ($runtime, $closure): void {
+        expect($runtime->debitOpeningPosition($closure)->amountMinor)->toBe(56120)
+            ->and($runtime->debitOpeningPosition($closure)->amountMinor)->toBe(56120);
+    });
+    expect((int) $ledger->fresh()->getBalanceIntAttribute())->toBe(0)
+        ->and(TreasuryPositionOperation::query()->where('operation_reference', 'fixture-royalty-closure')->count())->toBe(1);
+});
